@@ -25,10 +25,12 @@ def test_notifications_use_soft_inject():
 
 
 def test_query_correlation_via_pending_map():
-    """Pending queries are correlated via a map keyed on pre-generated message IDs."""
+    """Pending queries are correlated via a map with assistantMessageId pinned
+    from message.updated events, and text accumulated via message.part.updated."""
     assert "pendingQueries" in PLUGIN_CONTENT
-    assert "messageID: messageId" in PLUGIN_CONTENT
+    assert "assistantMessageId" in PLUGIN_CONTENT
     assert "resolvePendingQuery" in PLUGIN_CONTENT
+    assert "message.part.updated" in PLUGIN_CONTENT
 
 
 def test_session_events_filter_by_parentid():

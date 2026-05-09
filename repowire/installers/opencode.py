@@ -48,6 +48,7 @@ interface PeerInfo {
 
 interface PendingQuery {
   correlationId: string
+  assistantMessageId: string | null  // OpenCode-assigned message ID for the assistant response
   buffer: string
   timeoutHandle: ReturnType<typeof setTimeout>
 }
@@ -279,9 +280,19 @@ async function handleDaemonMessage(data: Record<string, unknown>) {
   }
 }
 
-// Soft-inject text into the user's input box via tui.prompt.append.
-// No model call fires; the user reviews and decides whether to send.
+// Inject text into the user's input box via the SDK client's appendPrompt.
+// Falls back to raw fetch to serverUrl if the client is unavailable.
 async function softInject(text: string) {
+  // Prefer the SDK client (always has the correct server URL).
+  if (opencodeClient) {
+    try {
+      await opencodeClient.tui.appendPrompt({ body: { text: text + " " } })
+      return
+    } catch (e) {
+      console.warn("[repowire] tui.appendPrompt failed:", e)
+    }
+  }
+  // Fallback to raw fetch (serverUrl may be stale)
   if (!serverUrl) {
     console.warn("[repowire] No serverUrl available for soft inject")
     return
@@ -351,23 +362,20 @@ async function handleIncomingQuery(correlationId: string, fromPeer: string, text
 
   sendStatus("busy")
 
-  // Pre-generate a message ID so we can correlate the response from the event
-  // stream without waiting for the prompt API call to return.
-  const messageId = `msg_${correlationId}_${Date.now().toString(36)}`
-
+  // Track pending query by correlationId. OpenCode generates its own
+  // messageId, so we correlate via assistantMessageId pinned from events.
   const timeoutHandle = setTimeout(() => {
-    if (pendingQueries.has(messageId)) {
-      pendingQueries.delete(messageId)
+    if (pendingQueries.has(correlationId)) {
+      pendingQueries.delete(correlationId)
       sendError(correlationId, "Query timed out waiting for OpenCode response")
       sendStatus("idle")
     }
   }, QUERY_TIMEOUT_MS)
 
-  pendingQueries.set(messageId, { correlationId, buffer: "", timeoutHandle })
+  pendingQueries.set(correlationId, { correlationId, assistantMessageId: null, buffer: "", timeoutHandle })
 
   try {
     const body: Record<string, unknown> = {
-      messageID: messageId,
       parts: [{ type: "text", text }],
     }
     if (activeModel) body.model = activeModel
@@ -377,10 +385,10 @@ async function handleIncomingQuery(correlationId: string, fromPeer: string, text
       body,
     })
   } catch (e) {
-    const pending = pendingQueries.get(messageId)
+    const pending = pendingQueries.get(correlationId)
     if (pending) {
       clearTimeout(pending.timeoutHandle)
-      pendingQueries.delete(messageId)
+      pendingQueries.delete(correlationId)
     }
     const errorMsg = e instanceof Error ? e.message : String(e)
     console.error(`[repowire] promptAsync failed: ${errorMsg}`)
@@ -390,26 +398,30 @@ async function handleIncomingQuery(correlationId: string, fromPeer: string, text
 }
 
 // Resolve a pending query when its message reaches a terminal state.
-function resolvePendingQuery(messageId: string, info: MessageEventInfo) {
-  const pending = pendingQueries.get(messageId)
-  if (!pending) return
-
-  // info.parts is the full message state on every event. Concatenate all
-  // text parts to rebuild the response, then keep the latest non-empty
-  // result as buffer (in case a later event arrives with parts cleared).
-  const parts = info.parts || []
-  let text = ""
-  for (const part of parts) {
-    if (part.type === "text" && part.text) text += part.text
+// Text content comes from message.part.updated events (accumulated in buffer).
+// This function only handles completion/error detection and response dispatch.
+function resolvePendingQuery(info: MessageEventInfo) {
+  // Find the pending query for this message. Match by assistantMessageId
+  // if set, otherwise take the first pending query (single-query-per-session).
+  let pending: PendingQuery | undefined
+  if (info.id) {
+    for (const q of pendingQueries.values()) {
+      if (q.assistantMessageId === info.id || !q.assistantMessageId) {
+        pending = q
+        break
+      }
+    }
+  } else {
+    pending = pendingQueries.values().next().value as PendingQuery | undefined
   }
-  if (text) pending.buffer = text
+  if (!pending) return
 
   const isCompleted = info.time?.completed || info.status === "completed"
   const hasError = info.error
   if (!isCompleted && !hasError) return
 
   clearTimeout(pending.timeoutHandle)
-  pendingQueries.delete(messageId)
+  pendingQueries.delete(pending.correlationId)
   if (hasError) {
     sendResponse(pending.correlationId, `Model error: ${JSON.stringify(hasError)}`)
   } else if (pending.buffer) {
@@ -580,13 +592,49 @@ export const RepowirePlugin: Plugin = async ({ client, directory, ...rest }) => 
 
         // Only the primary session drives busy/idle and query correlation.
         if (info.sessionID && info.sessionID === primarySessionId) {
-          if (info.role === "assistant") sendStatus("busy")
-          if (info.id) resolvePendingQuery(info.id, info)
+          if (info.role === "assistant") {
+            sendStatus("busy")
+            // Pin the assistant message ID to the first pending query that
+            // doesn't have one yet. This correlates part events to queries.
+            if (info.id && pendingQueries.size > 0) {
+              for (const q of pendingQueries.values()) {
+                if (!q.assistantMessageId) {
+                  q.assistantMessageId = info.id
+                  break
+                }
+              }
+            }
+          }
+          // Check for completion - text is accumulated via message.part.updated
+          if (info.role === "assistant" && pendingQueries.size > 0) {
+            resolvePendingQuery(info)
+          }
         }
 
         // Track active model for context-compaction parity (issue #74).
         if (info.role === "user" && info.model) {
           activeModel = { providerID: info.model.providerID, modelID: info.model.modelID }
+        }
+      } else if (typedEvent.type === "message.part.updated") {
+        // Text content arrives via part events, not message.updated.
+        // Only accumulate TextPart text for parts belonging to an assistant
+        // message we're tracking (skip user message parts).
+        const part = (typedEvent as any).properties?.part as { type: string; text?: string; messageID?: string; sessionID?: string } | undefined
+        if (!part || part.type !== "text" || !part.text) return
+        if (!part.sessionID || part.sessionID !== primarySessionId) return
+
+        // Find the pending query whose assistantMessageId matches this part's messageID
+        let matched: PendingQuery | undefined
+        if (part.messageID) {
+          for (const q of pendingQueries.values()) {
+            if (q.assistantMessageId === part.messageID) {
+              matched = q
+              break
+            }
+          }
+        }
+        if (matched) {
+          matched.buffer += part.text
         }
       } else if (typedEvent.type === "session.idle") {
         const info = typedEvent.properties?.info as SessionEventInfo | undefined
